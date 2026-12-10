@@ -1,0 +1,23 @@
+{
+  "name": "voip-engine",
+  "version": "0.1.0",
+  "description": "Standalone WhatsApp Web VoIP WASM + WebRTC relay engine decoupled from Baileys socket via RemoteSignalingTransport.",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.mjs",
+      "types": "./dist/index.d.mts"
+    }
+  },
+  "dependencies": {
+    "@roamhq/wrtc": "^0.10.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,8 @@
+node_modules
+dist
+vendor/voip-engine/dist
+vendor/voip-engine/node_modules
+.git
+.env
+coverage
+*.log
