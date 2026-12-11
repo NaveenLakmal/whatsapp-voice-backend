@@ -98,7 +98,7 @@ export default () => {
         process.env.CALL_WASM_IDLE_DESTROY_MS,
         5 * 60 * 1000,
       ),
-      pthreadPoolSize: parseIntEnv(process.env.CALL_WASM_PTHREAD_POOL_SIZE, 20),
+      pthreadPoolSize: parseIntEnv(process.env.CALL_WASM_PTHREAD_POOL_SIZE, 6),
     },
   };
 };

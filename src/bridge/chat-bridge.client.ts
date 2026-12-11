@@ -98,13 +98,21 @@ export class ChatBridgeClient
     this.clearTimers();
     this.rejectAllPendingRpcs(new Error('Voice Backend is shutting down.'));
     if (this.ws) {
+      const socket = this.ws;
+      this.ws = null;
       try {
-        this.ws.removeAllListeners();
-        this.ws.close(1000, 'shutdown');
+        socket.removeAllListeners();
+        socket.on('error', () => {
+          // Ignore async close errors while shutting down.
+        });
+        if (socket.readyState === WebSocket.CONNECTING) {
+          socket.terminate();
+        } else if (socket.readyState === WebSocket.OPEN) {
+          socket.close(1000, 'shutdown');
+        }
       } catch {
         // Ignore close errors during shutdown.
       }
-      this.ws = null;
     }
     this.isConnected = false;
   }

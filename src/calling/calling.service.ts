@@ -537,7 +537,7 @@ export class CallingService implements OnModuleInit, OnModuleDestroy {
       const bufferSeconds =
         this.config.get<number>('calling.feederBufferSeconds') ?? 0.6;
       const pthreadPoolSize =
-        this.config.get<number>('calling.pthreadPoolSize') ?? 20;
+        this.config.get<number>('calling.pthreadPoolSize') ?? 6;
 
       const client = new EngineClient({
         feederOptions: { bufferSeconds },
@@ -681,12 +681,13 @@ export class CallingService implements OnModuleInit, OnModuleDestroy {
 
     const onAudio = (pcm: Float32Array) => {
       if (this.activeSession !== session || !pcm || pcm.length === 0) return;
-      const copy = new Float32Array(pcm.length);
-      copy.set(pcm);
+      const audio = Buffer.from(
+        new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength),
+      );
       this.events.emit('calling.audio.in', {
         ownerSocketId: session.ownerSocketId,
         callId: session.callId,
-        audio: Buffer.from(copy.buffer),
+        audio,
       });
     };
 

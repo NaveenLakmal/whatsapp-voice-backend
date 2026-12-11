@@ -2,14 +2,15 @@
  * WhatsApp VoIP WASM engine.
  *
  * Loads the WhatsApp Web VoIP WASM stack inside a Node.js `vm.Context`,
- * spawns a 20-thread `worker_threads` pool to mirror the browser's pthread
- * model, and exposes a callback-based JS bridge. Audio-only (no video).
+ * configures Emscripten's `worker_threads` pthread pool, and exposes a
+ * callback-based JS bridge. Audio-only (no video).
  *
  * @author ShellTear
  */
 import * as vm from "node:vm";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as v8 from "node:v8";
 import { randomFillSync } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
@@ -18,8 +19,21 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const CALL_WASM_AB_PROPS_JSON = process.env.CALL_WASM_AB_PROPS_JSON ?? "";
-const DEFAULT_PTHREAD_POOL_SIZE = 20;
+const DEFAULT_PTHREAD_POOL_SIZE = 6;
 const VOIP_READY_TIMEOUT_MS = 15_000;
+const VOIP_SYNC_READY_SETTLE_MS = 50;
+let runtimeV8FlagsApplied = false;
+
+const applyRuntimeWasmV8Guards = (): void => {
+  if (runtimeV8FlagsApplied) return;
+  runtimeV8FlagsApplied = true;
+  if (process.execArgv.includes("--liftoff-only")) return;
+  try {
+    // Prevent V8 TurboFan background WASM tier-up from allocating ~1 GB C++ IR heap
+    // on low-RAM hosts when Node is started without `--liftoff-only`.
+    v8.setFlagsFromString("--wasm-tiering-budget=2000000000 --flush-liftoff-code");
+  } catch {}
+};
 
 const resolvePthreadPoolSize = (override?: number): number => {
   const raw =
@@ -131,6 +145,9 @@ class NodeWorkerMessagePort {
     if (typeof worker.on === "function") {
       worker.on("message", (data: any) => this.#handleMessage(data));
       worker.on("error", () => {});
+      worker.once("exit", () => {
+        this.#listeners.clear();
+      });
     } else if (typeof worker.addEventListener === "function") {
       worker.addEventListener("message", (ev: any) => this.#handleMessage(ev?.data ?? ev));
     }
@@ -261,15 +278,11 @@ export class WasmEngine {
   readonly #moduleRegistry = new Map<string, { deps: string[]; factory: Function; exports?: any }>();
   #vmContext: vm.Context | null = null;
 
-  #unusedWorkers: NodeWorkerMessagePort[] = [];
-  #runningWorkers: NodeWorkerMessagePort[] = [];
-  readonly #pthreads: Record<number, NodeWorkerMessagePort> = {};
-  #nextWorkerID = 1;
+  readonly #managedWorkers = new Set<Worker>();
 
   #wasmModule: WebAssembly.Module | null = null;
   #wasmMemory: WebAssembly.Memory | null = null;
-  #removeRunDependencyCallback: ((dep: string) => void) | null = null;
-  #workersLoadedCount = 0;
+  #supportsOnVoipReadyCallback = false;
 
   #audioPlaybackLoopInterval: NodeJS.Timeout | null = null;
   #audioPlaybackBuffer: number | null = null;
@@ -281,9 +294,12 @@ export class WasmEngine {
   #voipReadyPromise: Promise<void> | null = null;
 
   #workerModulesCode = "";
+  #workerModulesPath = "";
   #loaderCode = "";
+  #loaderCodePath = "";
 
   constructor(config: WasmEngineConfig = {}) {
+    applyRuntimeWasmV8Guards();
     this.#pthreadPoolSize = resolvePthreadPoolSize(config.pthreadPoolSize);
     const basePath = config.resourcesPath
       ? (path.isAbsolute(config.resourcesPath) ? config.resourcesPath : path.resolve(process.cwd(), config.resourcesPath))
@@ -320,33 +336,56 @@ export class WasmEngine {
       throw new Error(`WASM file not found: ${this.#config.wasmPath}`);
     }
 
-    const wasmBuffer = this.#config.wasmBinary
+    let wasmBuffer: Buffer | null = this.#config.wasmBinary
       ? Buffer.from(this.#config.wasmBinary)
       : fs.readFileSync(this.#config.wasmPath);
 
-    const diskWorkerCode = fs.existsSync(workerFile) ? fs.readFileSync(workerFile, "utf8") : "";
-    this.#workerModulesCode = this.#config.workerModulesCode ?? diskWorkerCode;
+    const hasInlineWorkerCode = typeof this.#config.workerModulesCode === "string";
+    const diskWorkerCode =
+      !hasInlineWorkerCode && fs.existsSync(workerFile)
+        ? fs.readFileSync(workerFile, "utf8")
+        : "";
+    const workerCodeToRun = this.#config.workerModulesCode ?? diskWorkerCode;
+    // Only retain raw source in memory if caller supplied inline code instead of a disk file.
+    this.#workerModulesCode = hasInlineWorkerCode ? (this.#config.workerModulesCode ?? "") : "";
+    this.#workerModulesPath = !hasInlineWorkerCode && fs.existsSync(workerFile) ? workerFile : "";
+
     const workerBundleHasLoader =
-      typeof this.#workerModulesCode === "string" && /WAWebVoipWebWasmLoader/.test(this.#workerModulesCode);
+      typeof workerCodeToRun === "string" && /WAWebVoipWebWasmLoader/.test(workerCodeToRun);
 
     // Skip the on-disk loader.js if the worker bundle already has a loader —
     // the standalone loader.js is older and would clobber the freshly fetched
     // bindings inside worker-modules.js.
-    this.#loaderCode = this.#config.loaderCode ??
-      (workerBundleHasLoader ? "" : fs.existsSync(loaderFile) ? fs.readFileSync(loaderFile, "utf8") : "");
+    const hasInlineLoaderCode = typeof this.#config.loaderCode === "string";
+    const diskLoaderCode =
+      !hasInlineLoaderCode && !workerBundleHasLoader && fs.existsSync(loaderFile)
+        ? fs.readFileSync(loaderFile, "utf8")
+        : "";
+    const loaderCodeToRun = this.#config.loaderCode ?? diskLoaderCode;
+    this.#loaderCode = hasInlineLoaderCode ? (this.#config.loaderCode ?? "") : "";
+    this.#loaderCodePath =
+      !hasInlineLoaderCode && !workerBundleHasLoader && fs.existsSync(loaderFile)
+        ? loaderFile
+        : "";
 
-    if (!this.#loaderCode && !this.#workerModulesCode) {
+    if (!loaderCodeToRun && !workerCodeToRun) {
       throw new Error("No loader/worker code available to initialize VoIP");
     }
 
+    this.#supportsOnVoipReadyCallback =
+      /onVoipReady|_on_voip_ready/.test(workerCodeToRun) ||
+      /onVoipReady|_on_voip_ready/.test(loaderCodeToRun);
+
     const memory = new WebAssembly.Memory({ initial: 256, maximum: 32768, shared: true });
     this.#wasmMemory = memory;
-    this.#wasmModule = await WebAssembly.compile(wasmBuffer);
+    const compiledModule = await WebAssembly.compile(wasmBuffer as BufferSource);
+    wasmBuffer = null;
+    this.#wasmModule = compiledModule;
     this.#vmContext = this.#createVMContext(memory);
 
     const runModuleCode = (code: string) => { if (code) vm.runInContext(code, this.#vmContext!); };
-    runModuleCode(this.#workerModulesCode);
-    runModuleCode(this.#loaderCode);
+    runModuleCode(workerCodeToRun);
+    runModuleCode(loaderCodeToRun);
 
     (this.#vmContext as any).WAWebVoipWebWasmWorkerResource = this.#requireModule("WAWebVoipWebWasmWorkerResource");
 
@@ -369,17 +408,22 @@ export class WasmEngine {
     }
 
     if (!WasmEngine.#globalCallbacksRegistered) this.#registerGlobalCallbacks();
-    await this.#initPThreadPool();
-    const workersLoadingPromise = this.#loadWasmModuleToAllWorkers();
 
-    const readyPromise = wasmLoader({
-      wasmBinary: wasmBuffer,
+    const instance = await wasmLoader({
+      pthreadPoolSizeOverride: this.#pthreadPoolSize,
       wasmMemory: memory,
+      instantiateWasm: (
+        imports: WebAssembly.Imports,
+        receiveInstance: (inst: WebAssembly.Instance, mod: WebAssembly.Module) => any,
+      ) => {
+        const wasmInstance = new WebAssembly.Instance(compiledModule, imports);
+        return receiveInstance(wasmInstance, compiledModule);
+      },
       locateFile: () => this.#config.wasmPath,
       onRuntimeInitialized: () => {},
     });
-
-    const [instance] = await Promise.all([readyPromise, workersLoadingPromise]);
+    // Emscripten stores the compiled module internally for workers; drop outer JS ref.
+    this.#wasmModule = null;
     this.#instance = instance;
     this.#initialized = true;
     WasmEngine.#activeCallbacks = this.#config.callbacks ?? {};
@@ -395,22 +439,37 @@ export class WasmEngine {
     if (this.#instance && typeof this.#instance.endCall === "function") {
       try { this.#instance.endCall(0, false); } catch {}
     }
-    for (const worker of [...this.#runningWorkers, ...this.#unusedWorkers]) {
-      try { worker.terminate(); } catch {}
+    try {
+      this.#instance?.PThread?.terminateAllThreads?.();
+    } catch {}
+    for (const worker of [...this.#managedWorkers]) {
+      try {
+        void worker.terminate().catch(() => {});
+      } catch {}
     }
-    this.#runningWorkers = [];
-    this.#unusedWorkers = [];
+    this.#managedWorkers.clear();
     this.#instance = null;
     this.#vmContext = null;
     this.#moduleRegistry.clear();
     this.#wasmModule = null;
     this.#wasmMemory = null;
+    this.#workerModulesCode = "";
+    this.#workerModulesPath = "";
+    this.#loaderCode = "";
+    this.#loaderCodePath = "";
     this.#initialized = false;
     this.#voipStackInitialized = false;
     this.#voipStackInitPromise = null;
+    this.#voipReadyResolver = null;
+    this.#voipReadyPromise = null;
+    WasmEngine.#activeCallbacks = {};
     WasmEngine.#activeVoipReadyResolver = null;
     WasmEngine.#activeStartPlaybackLoop = null;
     WasmEngine.#activeStopPlaybackLoop = null;
+    if (typeof global !== "undefined") {
+      delete (global as any).WhatsAppVoipWasmCallbacks;
+      delete (global as any).WhatsAppVoipWasmWorkerCompatibleCallbacks;
+    }
   };
 
   initVoipStack = (selfJid: string, meUserJid: string, selfLid: string): void => {
@@ -443,12 +502,21 @@ export class WasmEngine {
           }
         }
 
+        const readyWaitMs = this.#supportsOnVoipReadyCallback
+          ? VOIP_READY_TIMEOUT_MS
+          : VOIP_SYNC_READY_SETTLE_MS;
+        let readyTimer: ReturnType<typeof setTimeout> | null = null;
         Promise.race([
           this.#voipReadyPromise,
-          new Promise<void>((r) => setTimeout(() => {
-            this.#voipStackInitialized = true; r();
-          }, VOIP_READY_TIMEOUT_MS)),
+          new Promise<void>((r) => {
+            readyTimer = setTimeout(() => {
+              this.#voipStackInitialized = true;
+              r();
+            }, readyWaitMs);
+            readyTimer.unref?.();
+          }),
         ]).finally(() => {
+          if (readyTimer) clearTimeout(readyTimer);
           this.#voipStackInitPromise = null;
           resolveInit();
         });
@@ -698,7 +766,13 @@ export class WasmEngine {
         const numFloats = Math.floor(bufferSize / 4);
         if (index < 0 || index + numFloats > heapF32.length) return;
         const audioData = new Float32Array(heapF32.buffer, heapF32.byteOffset + index * 4, numFloats);
-        const hasNonZero = audioData.some((s) => Math.abs(s) > 0.0001);
+        let hasNonZero = false;
+        for (let i = 0; i < numFloats; i += 1) {
+          if (Math.abs(audioData[i]!) > 0.0001) {
+            hasNonZero = true;
+            break;
+          }
+        }
         if (hasNonZero) this.#config.callbacks?.onAudioPlaybackData?.(audioData);
       } catch {}
     }, 16);
@@ -778,62 +852,6 @@ export class WasmEngine {
         else if (typeof value === "string" && setString) setString(key, value);
       } catch {}
     }
-  };
-
-  #allocateUnusedWorker = (): void => {
-    const workerScriptPath = resolveWorkerScriptPath();
-    if (!fs.existsSync(workerScriptPath)) return;
-    try {
-      const worker = new Worker(workerScriptPath, {
-        stdout: true, stderr: true,
-        execArgv: [],
-        workerData: {
-          wasmPath: this.#config.wasmPath,
-          wasmBinary: this.#config.wasmBinary,
-          workerModulesCode: this.#workerModulesCode,
-          loaderCode: this.#loaderCode,
-          loaderModuleName: this.#config.loaderModuleName,
-          resourcesPath: this.#config.resourcesPath,
-          enableLogs: this.#config.enableLogs,
-        },
-      });
-      const port = new NodeWorkerMessagePort(worker, "WAWebVoipWebWasmWorker");
-      worker.stdout?.on("data", () => {}); // suppress noisy worker stdout
-      worker.stderr?.on("data", filterWorkerStderr);
-      this.#unusedWorkers.push(port);
-    } catch {}
-  };
-
-  #initPThreadPool = async (): Promise<void> => {
-    for (let i = 0; i < this.#pthreadPoolSize; i += 1) this.#allocateUnusedWorker();
-  };
-
-  #loadWasmModuleToWorker = (worker: NodeWorkerMessagePort): Promise<void> =>
-    new Promise((resolve) => {
-      const loadedHandler = (msg: any): void => {
-        if (msg && msg.cmd === "loaded") {
-          worker.removeMessageListener("cmd", loadedHandler);
-          this.#workersLoadedCount += 1;
-          if (this.#workersLoadedCount >= this.#pthreadPoolSize && this.#removeRunDependencyCallback) {
-            this.#removeRunDependencyCallback("loading-workers");
-          }
-          resolve();
-        }
-      };
-      worker.addMessageListener("cmd", loadedHandler);
-      worker.workerID = this.#nextWorkerID++;
-      worker.postMessage({
-        cmd: "load", type: "cmd",
-        wasmMemory: this.#wasmMemory,
-        wasmModule: this.#wasmModule,
-        workerID: worker.workerID,
-        handlers: [],
-      });
-    });
-
-  #loadWasmModuleToAllWorkers = async (): Promise<void> => {
-    this.#workersLoadedCount = 0;
-    await Promise.all(this.#unusedWorkers.map((w) => this.#loadWasmModuleToWorker(w)));
   };
 
   #registerGlobalCallbacks = (): void => {
@@ -931,13 +949,18 @@ export class WasmEngine {
             execArgv: [],
             workerData: {
               wasmPath: this.#config.wasmPath,
-              wasmBinary: this.#config.wasmBinary,
-              workerModulesCode: this.#workerModulesCode,
-              loaderCode: this.#loaderCode,
+              workerModulesCode: this.#workerModulesCode || undefined,
+              workerModulesPath: this.#workerModulesPath || undefined,
+              loaderCode: this.#loaderCode || undefined,
+              loaderCodePath: this.#loaderCodePath || undefined,
               loaderModuleName: this.#config.loaderModuleName,
               resourcesPath: this.#config.resourcesPath,
               enableLogs: this.#config.enableLogs,
             },
+          });
+          this.#managedWorkers.add(worker);
+          worker.once("exit", () => {
+            this.#managedWorkers.delete(worker);
           });
           worker.stdout?.on("data", () => {});
           worker.stderr?.on("data", filterWorkerStderr);
@@ -1124,13 +1147,8 @@ export class WasmEngine {
       wrapNativeSuper: (Class: any) => Class,
     };
 
-    const addRunDependency = (dep: string): void => {
-      if (dep === "loading-workers" && this.#workersLoadedCount >= this.#pthreadPoolSize) {
-        setImmediate(() => this.#removeRunDependencyCallback?.(dep));
-      }
-    };
+    const addRunDependency = (_dep: string): void => {};
     const removeRunDependency = (_dep: string): void => {};
-    this.#removeRunDependencyCallback = removeRunDependency;
 
     const webCrypto = {
       getRandomValues: <T extends ArrayBufferView>(arr: T): T => {
@@ -1188,40 +1206,6 @@ export class WasmEngine {
       URL: { createObjectURL: () => "blob:fake", revokeObjectURL: () => {} },
       Image: class { src = ""; onload = null; onerror = null; },
       Audio: class { src = ""; addEventListener() {} },
-      __NODE_PTHREAD: {
-        getUnusedWorker: (): any => {
-          if (this.#unusedWorkers.length === 0) return null;
-          const worker = this.#unusedWorkers.pop()!;
-          this.#runningWorkers.push(worker);
-          return worker;
-        },
-        returnWorkerToPool: (worker: any): void => {
-          const idx = this.#runningWorkers.indexOf(worker);
-          if (idx >= 0) {
-            this.#runningWorkers.splice(idx, 1);
-            this.#unusedWorkers.push(worker);
-          }
-        },
-        spawnThread: (params: any): number => {
-          const worker = this.#unusedWorkers.pop();
-          if (!worker) return 6;
-          this.#runningWorkers.push(worker);
-          this.#pthreads[params.pthread_ptr] = worker;
-          worker.pthread_ptr = params.pthread_ptr;
-          const pthreadTable = this.#instance?.PThread?.pthreads;
-          if (pthreadTable) pthreadTable[params.pthread_ptr] = worker;
-          worker.postMessage({
-            cmd: "run",
-            start_routine: params.startRoutine,
-            arg: params.arg,
-            pthread_ptr: params.pthread_ptr,
-          });
-          return 0;
-        },
-        unusedWorkersCount: () => this.#unusedWorkers.length,
-        runningWorkersCount: () => this.#runningWorkers.length,
-      },
-      __IS_NODE_PTHREAD_ENV: true,
     });
 
     context.self = context;

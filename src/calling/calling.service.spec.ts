@@ -63,7 +63,7 @@ describe('CallingService (Voice Backend)', () => {
         if (key === 'calling.maxDurationMs') return 60_000;
         if (key === 'calling.ringTimeoutMs') return 30_000;
         if (key === 'calling.feederBufferSeconds') return 0.6;
-        if (key === 'calling.pthreadPoolSize') return 20;
+        if (key === 'calling.pthreadPoolSize') return 6;
         if (key === 'calling.lazyInit') return opts.lazyInit ?? false;
         if (key === 'calling.idleDestroyMs')
           return opts.idleDestroyMs ?? 10_000;
@@ -250,5 +250,44 @@ describe('CallingService (Voice Backend)', () => {
       'connecting',
       'connected',
     ]);
+  });
+
+  it('rejects simultaneous startCall() races while first call is still initializing and allows sequential calls after end', async () => {
+    let resolveCall!: (call: MockActiveCall) => void;
+    const call1 = new MockActiveCall();
+    call1.callId = 'CALL-FIRST';
+    const call2 = new MockActiveCall();
+    call2.callId = 'CALL-SECOND';
+
+    const { service, mockVoipClient } = createDeps();
+    mockVoipClient.call
+      .mockImplementationOnce(
+        () =>
+          new Promise<MockActiveCall>((res) => {
+            resolveCall = res;
+          }),
+      )
+      .mockResolvedValueOnce(call2);
+
+    const firstPromise = service.startCall('sock-1', 'visitor-1');
+    const secondPromise = service.startCall('sock-2', 'visitor-2');
+
+    const secondRes = await secondPromise;
+    expect(secondRes.ok).toBe(false);
+    expect(secondRes.code).toBe('CALL_BUSY');
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockVoipClient.call).toHaveBeenCalledTimes(1);
+
+    resolveCall(call1);
+    const firstRes = await firstPromise;
+    expect(firstRes.ok).toBe(true);
+    expect(firstRes.callId).toBe('CALL-FIRST');
+
+    call1.emit('ended', 'hangup');
+    const thirdRes = await service.startCall('sock-3', 'visitor-3');
+    expect(thirdRes.ok).toBe(true);
+    expect(thirdRes.callId).toBe('CALL-SECOND');
   });
 });

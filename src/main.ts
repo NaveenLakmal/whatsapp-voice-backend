@@ -1,3 +1,15 @@
+import v8 from 'node:v8';
+
+if (!process.execArgv.includes('--liftoff-only')) {
+  try {
+    v8.setFlagsFromString(
+      '--wasm-tiering-budget=2000000000 --flush-liftoff-code',
+    );
+  } catch {
+    // Ignore unsupported V8 flags on non-standard runtimes.
+  }
+}
+
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';

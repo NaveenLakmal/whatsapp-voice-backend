@@ -26,7 +26,9 @@ interface WorkerData {
   wasmPath?: string;
   wasmBinary?: Uint8Array;
   workerModulesCode?: string;
+  workerModulesPath?: string;
   loaderCode?: string;
+  loaderCodePath?: string;
   loaderModuleName?: string;
   resourcesPath?: string;
   enableLogs?: boolean;
@@ -825,20 +827,31 @@ type WhatsAppVoipWasmWorkerCompatibleCallbacks = Record<string, (...args: any[])
 
 let wasmLoader: Function | null = null;
 
-if (typedWorkerData && (typedWorkerData.loaderCode || typedWorkerData.workerModulesCode)) {
+const workerModulesCodeToLoad =
+  typedWorkerData?.workerModulesCode ||
+  (typedWorkerData?.workerModulesPath && fs.existsSync(typedWorkerData.workerModulesPath)
+    ? fs.readFileSync(typedWorkerData.workerModulesPath, "utf8")
+    : "");
+const loaderCodeToLoad =
+  typedWorkerData?.loaderCode ||
+  (typedWorkerData?.loaderCodePath && fs.existsSync(typedWorkerData.loaderCodePath)
+    ? fs.readFileSync(typedWorkerData.loaderCodePath, "utf8")
+    : "");
+
+if (loaderCodeToLoad || workerModulesCodeToLoad) {
   try {
     const modulePrelude = "var __d = global.__d, __r = global.__r;\n";
     const savedCallbacks = (global as any).self.WhatsAppVoipWasmWorkerCompatibleCallbacks;
 
-    if (typedWorkerData.workerModulesCode) {
-      const workerScript = new vm.Script(modulePrelude + typedWorkerData.workerModulesCode, {
+    if (workerModulesCodeToLoad) {
+      const workerScript = new vm.Script(modulePrelude + workerModulesCodeToLoad, {
         filename: "workerModulesCode-SEM22icu2S7.js",
       });
       workerScript.runInThisContext();
     }
 
-    if (typedWorkerData.loaderCode) {
-      const loaderScript = new vm.Script(modulePrelude + typedWorkerData.loaderCode, {
+    if (loaderCodeToLoad) {
+      const loaderScript = new vm.Script(modulePrelude + loaderCodeToLoad, {
         filename: "loaderCode-1eFv_3F3hOU.js",
       });
       loaderScript.runInThisContext();
